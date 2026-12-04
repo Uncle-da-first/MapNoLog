@@ -38,7 +38,7 @@ class MapNoLogApp extends StatelessWidget {
 }
 
 /// ====================================================================
-/// LocationFuzzer — non-linear privacy engine (no Flutter dependencies)
+/// LocationFuzzer — non-linear privacy engine (secure, speed-capped)
 /// ====================================================================
 ///
 /// Protection model:
@@ -47,79 +47,125 @@ class MapNoLogApp extends StatelessWidget {
 ///   • Traffic/jam data stays real because it's requested for the fuzzed zone.
 ///   • Nothing leaves the device — no server, no account, no telemetry.
 ///
-/// Non-linear fuzzing (why):
+/// Why non-linear:
 ///   • Simple linear offset (±fixed meters) can be averaged out over time —
 ///     an attacker collecting many fuzzed points converges to the real fix.
 ///   • Here we add:
-///     1. Chaotic bearing walk (vector changes pseudo-randomly each rotation).
-///     2. Additive jitter (small high-frequency noise on top of base offset).
-///     3. Drift envelope (offset magnitude oscillates, not constant).
+///     1. Random.secure() — harder to reconstruct PRNG state.
+///     2. Dual-frequency drift + random phases — envelope is harder to subtract.
+///     3. Soft bearing walk (~±7°) — track looks natural, not jittery.
+///     4. Speed cap on fuzzed point — no teleports between updates.
+///     5. Auto-rotation inside fuzz() — no missed rotations.
 ///   • Result: a moving cloud around the real position, not a single point.
 /// ====================================================================
 class LocationFuzzer {
-  static const double _minBaseMeters = 300.0;
-  static const double _maxBaseMeters = 800.0;
-  static const double _jitterMeters = 60.0;      // high-frequency noise amplitude
-  static const double _driftPeriodSec = 90.0;    // envelope oscillation period
+  static const double _minBaseMeters = 250.0;
+  static const double _maxBaseMeters = 900.0;
+  static const double _jitterMeters = 40.0;
   static const double _earthRadius = 6378137.0;
 
-  final Random _random;
+  final math.Random _random;
   double _bearingRad = 0.0;
+  double _phase1 = 0.0;
+  double _phase2 = 0.0;
   DateTime? _lastRotation;
+  DateTime? _lastFuzzTime;
+  double? _lastFuzzLat;
+  double? _lastFuzzLon;
 
-  LocationFuzzer([int? seed]) : _random = Random(seed);
+  // Параметры, которые можно крутить
+  final Duration rotationInterval;
+  final double maxSpeedMps; // ограничение «скорости» fuzzed-точки
 
-  /// Pick a new chaotic vector (bearing + base distance + jitter).
+  LocationFuzzer({
+    int? seed,
+    this.rotationInterval = const Duration(seconds: 45),
+    this.maxSpeedMps = 25.0, // ~90 км/ч
+  }) : _random = math.Random.secure(seed) {
+    _bearingRad = _random.nextDouble() * 2 * math.pi;
+    _phase1 = _random.nextDouble() * 2 * math.pi;
+    _phase2 = _random.nextDouble() * 2 * math.pi;
+  }
+
   void rotateNoise() {
     _bearingRad = _random.nextDouble() * 2 * math.pi;
+    // Можно ещё чуть сдвигать фазы
+    _phase1 += (_random.nextDouble() - 0.5) * 0.4;
+    _phase2 += (_random.nextDouble() - 0.5) * 0.7;
     _lastRotation = DateTime.now();
   }
 
-  /// Apply current chaotic fuzzing to real coordinates.
-  /// Returns [fuzzedLatitude, fuzzedLongitude].
   List<double> fuzz(double realLat, double realLon) {
     final now = DateTime.now();
-
-    // Base offset drifts between min and max over time (non-constant envelope).
     final t = now.millisecondsSinceEpoch / 1000.0;
-    final drift = 0.5 * (1.0 + math.sin(2 * math.pi * t / _driftPeriodSec));
+
+    // Более богатый drift (сумма двух синусов + случайная составляющая)
+    final drift = 0.5 * (1.0 +
+        0.6 * math.sin(2 * math.pi * t / 87.0 + _phase1) +
+        0.4 * math.sin(2 * math.pi * t / 143.0 + _phase2));
     final baseMeters = _minBaseMeters +
-        drift * (_maxBaseMeters - _minBaseMeters);
+        drift.clamp(0.0, 1.0) * (_maxBaseMeters - _minBaseMeters);
 
-    // High-frequency jitter (additive noise, changes every call).
-    final jitterMeters = (_random.nextDouble() - 0.5) * 2.0 * _jitterMeters;
-    final totalMeters = baseMeters + jitterMeters;
-
-    // Bearing walks pseudo-randomly on each call (not fixed between rotations).
-    final walk = (_random.nextDouble() - 0.5) * 0.6; // ±~0.3 rad
+    // Более мягкий walk
+    final walk = (_random.nextDouble() - 0.5) * 0.25; // ±~7°
     final bearing = _bearingRad + walk;
 
-    final deltaLat = (totalMeters * math.cos(bearing)) / _earthRadius;
-    final deltaLon =
-        (totalMeters * math.sin(bearing)) /
-            (_earthRadius * math.cos(realLat * math.pi / 180));
+    final jitterMeters = (_random.nextDouble() - 0.5) * 2.0 * _jitterMeters;
+    final totalMeters = (baseMeters + jitterMeters).clamp(150.0, 1100.0);
 
-    return [
-      realLat + (deltaLat * 180 / math.pi),
-      realLon + (deltaLon * 180 / math.pi),
-    ];
+    final deltaLat = (totalMeters * math.cos(bearing)) / _earthRadius;
+    final deltaLon = (totalMeters * math.sin(bearing)) /
+        (_earthRadius * math.cos(realLat * math.pi / 180));
+
+    double fuzzLat = realLat + (deltaLat * 180 / math.pi);
+    double fuzzLon = realLon + (deltaLon * 180 / math.pi);
+
+    // Ограничение скорости изменения fuzzed-точки
+    if (_lastFuzzLat != null && _lastFuzzTime != null) {
+      final dt = now.difference(_lastFuzzTime!).inMilliseconds / 1000.0;
+      if (dt > 0.05) {
+        final maxDist = maxSpeedMps * dt;
+        final dist = _haversineMeters(_lastFuzzLat!, _lastFuzzLon!, fuzzLat, fuzzLon);
+        if (dist > maxDist) {
+          final ratio = maxDist / dist;
+          fuzzLat = _lastFuzzLat! + (fuzzLat - _lastFuzzLat!) * ratio;
+          fuzzLon = _lastFuzzLon! + (fuzzLon - _lastFuzzLon!) * ratio;
+        }
+      }
+    }
+
+    _lastFuzzLat = fuzzLat;
+    _lastFuzzLon = fuzzLon;
+    _lastFuzzTime = now;
+
+    // Авто-ротация
+    maybeRotate(rotationInterval);
+
+    return [fuzzLat, fuzzLon];
   }
 
-  /// Rotate base bearing if the configured interval has passed.
-  /// Returns true if a rotation happened.
   bool maybeRotate(Duration interval) {
-    if (_lastRotation == null) {
-      rotateNoise();
-      return true;
-    }
-    if (nowDifference(_lastRotation!) >= interval) {
+    if (_lastRotation == null ||
+        nowDifference(_lastRotation!) >= interval) {
       rotateNoise();
       return true;
     }
     return false;
   }
 
-  static Duration nowDifference(DateTime then) => DateTime.now().difference(then);
+  static Duration nowDifference(DateTime then) =>
+      DateTime.now().difference(then);
+
+  static double _haversineMeters(double lat1, double lon1, double lat2, double lon2) {
+    final dLat = (lat2 - lat1) * math.pi / 180;
+    final dLon = (lon2 - lon1) * math.pi / 180;
+    final a = math.sin(dLat / 2) * math.sin(dLat / 2) +
+        math.cos(lat1 * math.pi / 180) *
+            math.cos(lat2 * math.pi / 180) *
+            math.sin(dLon / 2) *
+            math.sin(dLon / 2);
+    return _earthRadius * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a));
+  }
 
   double get bearingDegrees => _bearingRad * 180 / math.pi;
 }
@@ -142,10 +188,12 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
   double _outputLat = 0.0;
   double _outputLon = 0.0;
 
-  final LocationFuzzer _fuzzer = LocationFuzzer();
+  final LocationFuzzer _fuzzer = LocationFuzzer(
+    rotationInterval: const Duration(seconds: 45),
+    maxSpeedMps: 25.0, // ~90 км/ч
+  );
 
   StreamSubscription<Position>? _gpsStreamSubscription;
-  Timer? _rotationTimer;
 
   @override
   void initState() {
@@ -156,7 +204,6 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
   @override
   void dispose() {
     _gpsStreamSubscription?.cancel();
-    _rotationTimer?.cancel();
     super.dispose();
   }
 
@@ -194,7 +241,6 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
       return;
     }
 
-    _fuzzer.maybeRotate(const Duration(minutes: 2));
     final fuzzed = _fuzzer.fuzz(_realLat, _realLon);
     setState(() {
       _outputLat = fuzzed[0];
@@ -207,13 +253,7 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
       _isMaskingEnabled = value;
     });
 
-    if (_isMaskingEnabled) {
-      _fuzzer.rotateNoise();
-      _rotationTimer = Timer.periodic(const Duration(minutes: 2), (_) {
-        _applyFuzzing();
-      });
-    } else {
-      _rotationTimer?.cancel();
+    if (!_isMaskingEnabled) {
       _applyFuzzing();
     }
   }
@@ -275,7 +315,7 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
                         ),
                         Text(
                           _isMaskingEnabled
-                              ? 'Chaotic vector rotates every 2 min. Streaming fuzzed data to maps.'
+                              ? 'Chaotic vector rotates every 45 s. Streaming fuzzed data to maps.'
                               : 'GPS sensors are streaming raw telemetry.',
                           style: const TextStyle(
                             fontSize: 13,
