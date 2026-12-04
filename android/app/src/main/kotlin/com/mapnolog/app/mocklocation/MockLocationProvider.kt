@@ -161,23 +161,32 @@ class MockLocationProvider : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     private fun isMockLocationAvailable(): Boolean {
-        try {
-            // Проверяем, разрешены ли mock locations в системе
-            val mockEnabled = Settings.Secure.getInt(
+        return try {
+            // Android 6+: главный критерий — выбран ли наш package как mock location app
+            val mockApp = Settings.Secure.getString(
                 context.contentResolver,
-                Settings.Secure.ALLOW_MOCK_LOCATION,
-                0
-            ) == 1
-
-            // Проверяем, выбрано ли наше приложение как источник mock location
-            val mockPackage = Settings.Secure.getString(
-                context.contentResolver,
-                Settings.Secure.MOCK_LOCATION_APP
+                "mock_location_app" // Settings.Secure.MOCK_LOCATION_APP (устарел с API 23, но константа ещё нужна)
             )
 
-            return mockEnabled && (mockPackage == null || mockPackage == context.packageName)
+            if (mockApp != null && mockApp == context.packageName) {
+                return true
+            }
+
+            // Fallback для очень старых устройств (API < 23)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+                @Suppress("DEPRECATION")
+                val legacy = Settings.Secure.getInt(
+                    context.contentResolver,
+                    Settings.Secure.ALLOW_MOCK_LOCATION,
+                    0
+                ) == 1
+                return legacy
+            }
+
+            // На современных Android, если MOCK_LOCATION_APP не наш — mock недоступен
+            false
         } catch (_: Exception) {
-            return false
+            false
         }
     }
 }

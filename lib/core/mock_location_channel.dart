@@ -1,4 +1,4 @@
-import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 /// --------------------------------------------------------------------
@@ -7,7 +7,7 @@ import 'package:flutter/services.dart';
 /// Передаёт зашумлённые координаты в систему, чтобы картографические
 /// приложения (Google Maps, Apple Maps, Waze) получали их вместо
 /// реальных. Реализация на стороне Android в
-/// android/app/src/main/kotlin/com/example/map_no_log/mocklocation/
+/// android/app/src/main/kotlin/com/mapnolog/app/mocklocation/
 /// --------------------------------------------------------------------
 class MockLocationChannel {
   static const MethodChannel _channel = MethodChannel('mapnolog/mocklocation');

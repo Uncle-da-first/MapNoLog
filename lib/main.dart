@@ -56,10 +56,20 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
   double _outputLat = 0.0;
   double _outputLon = 0.0;
 
+  bool _mockLocationOk = false;
+
   @override
   void initState() {
     super.initState();
+    _checkMockLocation();
     _startStream();
+  }
+
+  Future<void> _checkMockLocation() async {
+    final ok = await MockLocationChannel.isMockLocationEnabled();
+    if (mounted) {
+      setState(() => _mockLocationOk = ok);
+    }
   }
 
   @override
@@ -72,9 +82,14 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
     await _stream.start(
       accuracy: LocationAccuracy.high,
       distanceFilterMeters: 2.0,
-      onFuzzedPosition: (Position fuzzed) {
-        // Отправляем зашумлённые координаты в нативный Android
-        MockLocationChannel.setMockLocation(fuzzed.latitude, fuzzed.longitude);
+      onFuzzedPosition: (Position pos) {
+        if (_stream.isMaskingEnabled) {
+          // В систему уходит только зашумлённая позиция
+          MockLocationChannel.setMockLocation(pos.latitude, pos.longitude);
+        } else {
+          // Слой выключен — снимаем mock, система возвращается к реальному GPS
+          MockLocationChannel.stopMockLocation();
+        }
       },
     );
 
@@ -98,7 +113,16 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
   }
 
   void _toggleMasking(bool value) {
-    _stream.setMasking(value);
+    setState(() {
+      _stream.setMasking(value);
+    });
+    if (!value) {
+      // Сразу снимаем mock, не дожидаясь следующего GPS-фикса
+      MockLocationChannel.stopMockLocation();
+    } else if (!_mockLocationOk) {
+      // Повторно проверяем: возможно, пользователь уже выбрал приложение
+      _checkMockLocation();
+    }
   }
 
 
@@ -173,6 +197,24 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
               ),
             ),
             const SizedBox(height: 40),
+            if (!_mockLocationOk) ...[
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF3E2723),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Colors.orangeAccent),
+                ),
+                child: const Text(
+                  '⚠️ Mock Location не выбран.\n'
+                  'Настройки → Для разработчиков → '
+                  'Выберите приложение для фиктивных местоположений → MapNoLog',
+                  style: TextStyle(color: Colors.orangeAccent, fontSize: 13),
+                ),
+              ),
+              const SizedBox(height: 20),
+            ],
             _buildCoordinateTile(
               'Real GPS (From Satellites)',
               _realLat,

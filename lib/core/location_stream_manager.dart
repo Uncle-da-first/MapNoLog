@@ -50,7 +50,7 @@ class LocationStreamManager {
         distanceFilter: distanceFilterMeters,
       ),
     ).listen((Position position) {
-      final realPosition = position;
+      // Real всегда один раз — только на экран пользователя
       _streamRealPosition.add(position);
 
       if (_isMaskingEnabled) {
@@ -61,14 +61,18 @@ class LocationStreamManager {
           timestamp: position.timestamp,
           accuracy: position.accuracy,
           altitude: position.altitude,
+          altitudeAccuracy: position.altitudeAccuracy,
           heading: position.heading,
+          headingAccuracy: position.headingAccuracy,
           speed: position.speed,
           speedAccuracy: position.speedAccuracy,
+          floor: position.floor,
+          isMocked: true,
         );
         _streamFuzzedPosition.add(fuzzed);
         onFuzzedPosition(fuzzed);
       } else {
-        _streamRealPosition.add(position);
+        // Без masking — в систему уходит реальная позиция
         onFuzzedPosition(position);
       }
     });
