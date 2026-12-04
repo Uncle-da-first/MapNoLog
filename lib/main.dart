@@ -1,7 +1,17 @@
 import 'dart:async';
-import 'package:flutter/material.dart';
 import 'dart:math' as math;
+import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
+
+/// --------------------------------------------------------------------
+/// MapNoLog — Privacy layer for map apps.
+/// --------------------------------------------------------------------
+/// Core idea (MVP):
+///   • Show the user their REAL position on screen (so navigation stays usable).
+///   • Feed map/traffic services a FUZZED position (±300–800 m, rotated every 2 min).
+///   • Traffic/jam data stays real because it's requested for the fuzzed zone.
+///   • Nothing leaves the device — no server, no account, no telemetry.
+/// --------------------------------------------------------------------
 
 void main() {
   runApp(const MapNoLogApp());
@@ -27,6 +37,67 @@ class MapNoLogApp extends StatelessWidget {
   }
 }
 
+/// ====================================================================
+/// LocationFuzzer — pure Dart fuzzing engine (no Flutter dependencies)
+/// ====================================================================
+class LocationFuzzer {
+  static const double _minOffsetMeters = 300.0;
+  static const double _maxOffsetMeters = 800.0;
+  static const double _earthRadius = 6378137.0;
+
+  final Random _random;
+  double _offsetMeters = 0.0;
+  double _bearingRad = 0.0;
+  DateTime? _lastRotation;
+
+  LocationFuzzer([int? seed]) : _random = Random(seed);
+
+  /// Generate a new random noise vector (distance + bearing).
+  void rotateNoise() {
+    _offsetMeters = _minOffsetMeters +
+        _random.nextDouble() * (_maxOffsetMeters - _minOffsetMeters);
+    _bearingRad = _random.nextDouble() * 2 * math.pi;
+    _lastRotation = DateTime.now();
+  }
+
+  /// Apply current noise vector to real coordinates.
+  /// Returns [fuzzedLatitude, fuzzedLongitude].
+  List<double> fuzz(double realLat, double realLon) {
+    if (_offsetMeters == 0.0) return [realLat, realLon];
+
+    final deltaLat =
+        (_offsetMeters * math.cos(_bearingRad)) / _earthRadius;
+    final deltaLon =
+        (_offsetMeters * math.sin(_bearingRad)) /
+            (_earthRadius * math.cos(realLat * math.pi / 180));
+
+    return [
+      realLat + (deltaLat * 180 / math.pi),
+      realLon + (deltaLon * 180 / math.pi),
+    ];
+  }
+
+  /// Rotate noise if the configured interval has passed.
+  /// Returns true if a rotation happened.
+  bool maybeRotate(Duration interval) {
+    if (_lastRotation == null) {
+      rotateNoise();
+      return true;
+    }
+    if (DateTime.now().difference(_lastRotation!) >= interval) {
+      rotateNoise();
+      return true;
+    }
+    return false;
+  }
+
+  double get offsetMeters => _offsetMeters;
+  double get bearingDegrees => _bearingRad * 180 / math.pi;
+}
+
+/// ====================================================================
+/// Main UI
+/// ====================================================================
 class MainMixerScreen extends StatefulWidget {
   const MainMixerScreen({super.key});
 
@@ -36,17 +107,16 @@ class MainMixerScreen extends StatefulWidget {
 
 class _MainMixerScreenState extends State<MainMixerScreen> {
   bool _isMaskingEnabled = false;
-  
+
   double _realLat = 0.0;
   double _realLon = 0.0;
   double _outputLat = 0.0;
   double _outputLon = 0.0;
-  
-  double _currentOffsetMeters = 0.0;
-  double _currentBearing = 0.0;
+
+  final LocationFuzzer _fuzzer = LocationFuzzer();
 
   StreamSubscription<Position>? _gpsStreamSubscription;
-  Timer? _noiseRotationTimer;
+  Timer? _rotationTimer;
 
   @override
   void initState() {
@@ -57,23 +127,19 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
   @override
   void dispose() {
     _gpsStreamSubscription?.cancel();
-    _noiseRotationTimer?.cancel();
+    _rotationTimer?.cancel();
     super.dispose();
   }
 
   Future<void> _initGPS() async {
-    bool serviceEnabled;
-    LocationPermission permission;
-
-    serviceEnabled = await Geolocator.isLocationServiceEnabled();
+    final serviceEnabled = await Geolocator.isLocationServiceEnabled();
     if (!serviceEnabled) return;
 
-    permission = await Geolocator.checkPermission();
+    var permission = await Geolocator.checkPermission();
     if (permission == LocationPermission.denied) {
       permission = await Geolocator.requestPermission();
       if (permission == LocationPermission.denied) return;
     }
-    
     if (permission == LocationPermission.deniedForever) return;
 
     _gpsStreamSubscription = Geolocator.getPositionStream(
@@ -86,22 +152,11 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
         _realLat = position.latitude;
         _realLon = position.longitude;
       });
-      _processCoordinates();
+      _applyFuzzing();
     });
   }
 
-  void _generateNewNoiseVector() {
-    final random = math.Random();
-    double minDistance = 300.0;
-    double maxDistance = 800.0;
-    
-    _currentOffsetMeters = minDistance + random.nextDouble() * (maxDistance - minDistance);
-    _currentBearing = random.nextDouble() * 2 * math.pi;
-    
-    _processCoordinates();
-  }
-
-  void _processCoordinates() {
+  void _applyFuzzing() {
     if (!_isMaskingEnabled || _realLat == 0.0) {
       setState(() {
         _outputLat = _realLat;
@@ -110,28 +165,27 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
       return;
     }
 
-    const double earthRadius = 6378137.0;
-    double deltaLat = (_currentOffsetMeters * math.cos(_currentBearing)) / earthRadius;
-    double deltaLon = (_currentOffsetMeters * math.sin(_currentBearing)) / (earthRadius * math.cos(_realLat * math.pi / 180));
-
+    _fuzzer.maybeRotate(const Duration(minutes: 2));
+    final fuzzed = _fuzzer.fuzz(_realLat, _realLon);
     setState(() {
-      _outputLat = _realLat + (deltaLat * 180 / math.pi);
-      _outputLon = _realLon + (deltaLon * 180 / math.pi);
+      _outputLat = fuzzed[0];
+      _outputLon = fuzzed[1];
     });
   }
 
   void _toggleMasking(bool value) {
-    _isMaskingEnabled = value;
-    
+    setState(() {
+      _isMaskingEnabled = value;
+    });
+
     if (_isMaskingEnabled) {
-      _generateNewNoiseVector();
-      _noiseRotationTimer = Timer.periodic(const Duration(minutes: 2), (timer) {
-        _generateNewNoiseVector();
+      _fuzzer.rotateNoise();
+      _rotationTimer = Timer.periodic(const Duration(minutes: 2), (_) {
+        _applyFuzzing();
       });
     } else {
-      _noiseRotationTimer?.cancel();
-      _currentOffsetMeters = 0.0;
-      _processCoordinates();
+      _rotationTimer?.cancel();
+      _applyFuzzing();
     }
   }
 
@@ -139,7 +193,10 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('📍 MapNoLog Engine', style: TextStyle(fontWeight: FontWeight.bold)),
+        title: const Text(
+          '📍 MapNoLog Engine',
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
         centerTitle: true,
         backgroundColor: const Color(0xFF16161A),
         elevation: 0,
@@ -152,10 +209,14 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
             Container(
               padding: const EdgeInsets.all(20),
               decoration: BoxDecoration(
-                color: _isMaskingEnabled ? const Color(0xFF0A2F24) : const Color(0xFF261818),
+                color: _isMaskingEnabled
+                    ? const Color(0xFF0A2F24)
+                    : const Color(0xFF261818),
                 borderRadius: BorderRadius.circular(16),
                 border: Border.all(
-                  color: _isMaskingEnabled ? const Color(0xFF1D9E75) : const Color(0xFFD32F2F),
+                  color: _isMaskingEnabled
+                      ? const Color(0xFF1D9E75)
+                      : const Color(0xFFD32F2F),
                   width: 1.5,
                 ),
               ),
@@ -163,7 +224,9 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
                 children: [
                   Icon(
                     _isMaskingEnabled ? Icons.shield_rounded : Icons.gpp_bad_rounded,
-                    color: _isMaskingEnabled ? const Color(0xFF1D9E75) : const Color(0xFFD32F2F),
+                    color: _isMaskingEnabled
+                        ? const Color(0xFF1D9E75)
+                        : const Color(0xFFD32F2F),
                     size: 40,
                   ),
                   const SizedBox(width: 15),
@@ -172,18 +235,23 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          _isMaskingEnabled ? "PRIVACY ACTIVE" : "TRACKING RISK",
+                          _isMaskingEnabled ? 'PRIVACY ACTIVE' : 'TRACKING RISK',
                           style: TextStyle(
-                            fontSize: 18, 
-                            fontWeight: FontWeight.bold, 
-                            color: _isMaskingEnabled ? const Color(0xFF1D9E75) : const Color(0xFFD32F2F)
+                            fontSize: 18,
+                            fontWeight: FontWeight.bold,
+                            color: _isMaskingEnabled
+                                ? const Color(0xFF1D9E75)
+                                : const Color(0xFFD32F2F),
                           ),
                         ),
                         Text(
-                          _isMaskingEnabled 
-                              ? "Vector updates every 2 min. Streaming fuzzed data." 
-                              : "GPS sensors are streaming raw telemetry.",
-                          style: const TextStyle(fontSize: 13, color: Colors.white70),
+                          _isMaskingEnabled
+                              ? 'Vector updates every 2 min. Streaming fuzzed data to maps.'
+                              : 'GPS sensors are streaming raw telemetry.',
+                          style: const TextStyle(
+                            fontSize: 13,
+                            color: Colors.white70,
+                          ),
                         ),
                       ],
                     ),
@@ -192,31 +260,31 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
               ),
             ),
             const SizedBox(height: 40),
-
             _buildCoordinateTile(
-              "Real GPS (From Satellites)", 
-              _realLat, 
-              _realLon, 
-              _realLat == 0.0 ? Colors.orange : Colors.grey
+              'Real GPS (From Satellites)',
+              _realLat,
+              _realLon,
+              _realLat == 0.0 ? Colors.orange : Colors.grey,
             ),
             const SizedBox(height: 15),
             _buildCoordinateTile(
-              "Fuzzed Stream Output", 
-              _outputLat, 
-              _outputLon, 
-              _isMaskingEnabled ? const Color(0xFF1D9E75) : Colors.grey
+              'Fuzzed Stream Output (to Map / Traffic Services)',
+              _outputLat,
+              _outputLon,
+              _isMaskingEnabled ? const Color(0xFF1D9E75) : Colors.grey,
             ),
-            
             if (_isMaskingEnabled) ...[
               const SizedBox(height: 10),
               Text(
-                "Current Vector: ~${_currentOffsetMeters.toStringAsFixed(1)}m at ${(_currentBearing * 180 / math.pi).toStringAsFixed(0)}°",
-                style: const TextStyle(color: Color(0xFF1D9E75), fontWeight: FontWeight.w500),
+                'Current Vector: ~${_fuzzer.offsetMeters.toStringAsFixed(1)}m at '
+                '${_fuzzer.bearingDegrees.toStringAsFixed(0)}°',
+                style: const TextStyle(
+                  color: Color(0xFF1D9E75),
+                  fontWeight: FontWeight.w500,
+                ),
               ),
             ],
-
             const SizedBox(height: 50),
-
             Transform.scale(
               scale: 1.5,
               child: Switch(
@@ -227,7 +295,7 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
             ),
             const SizedBox(height: 15),
             const Text(
-              "Toggle Dynamic Privacy Layer",
+              'Toggle Dynamic Privacy Layer',
               style: TextStyle(fontSize: 16, color: Colors.white54),
             ),
           ],
@@ -236,7 +304,12 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
     );
   }
 
-  Widget _buildCoordinateTile(String title, double lat, double lon, Color color) {
+  Widget _buildCoordinateTile(
+    String title,
+    double lat,
+    double lon,
+    Color color,
+  ) {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(15),
@@ -247,11 +320,18 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(title, style: TextStyle(fontSize: 12, color: color, fontWeight: FontWeight.bold)),
+          Text(
+            title,
+            style: TextStyle(fontSize: 12, color: color, fontWeight: FontWeight.bold),
+          ),
           const SizedBox(height: 6),
           Text(
-            lat == 0.0 ? "Waiting for GPS fix..." : "Lat: ${lat.toStringAsFixed(6)} | Lon: ${lon.toStringAsFixed(6)}",
-            style: const TextStyle(fontSize: 15, fontFamily: 'monospace', fontWeight: FontWeight.w500),
+            lat == 0.0 ? 'Waiting for GPS fix...' : 'Lat: ${lat.toStringAsFixed(6)} | Lon: ${lon.toStringAsFixed(6)}',
+            style: const TextStyle(
+              fontSize: 15,
+              fontFamily: 'monospace',
+              fontWeight: FontWeight.w500,
+            ),
           ),
         ],
       ),
