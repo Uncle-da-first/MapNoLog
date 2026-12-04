@@ -43,4 +43,18 @@ class MockLocationChannel {
       return false;
     }
   }
+
+  /// Проверить, включены ли Mock Locations и выбрано ли наше приложение.
+  static Future<bool> isMockLocationEnabled() async {
+    try {
+      final result = await _channel.invokeMethod<bool>('isMockLocationEnabled');
+      return result == true;
+    } on PlatformException catch (e) {
+      debugPrint('MockLocationChannel isMockLocationEnabled error: ${e.message}');
+      return false;
+    } catch (e) {
+      debugPrint('MockLocationChannel isMockLocationEnabled unexpected error: $e');
+      return false;
+    }
+  }
 }

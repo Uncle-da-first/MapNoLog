@@ -77,9 +77,9 @@ class LocationStreamManager {
   /// Включить/выключить слой приватности.
   void setMasking(bool enabled) {
     _isMaskingEnabled = enabled;
-    if (!enabled) {
-      _streamFuzzedPosition.close();
-    }
+    // Не закрываем контроллеры навсегда — просто переключаем флаг.
+    // При выключении поток зашумлённых координат прекращается,
+    // при включении — возобновляется автоматически в GPS listener.
   }
 
   bool get isMaskingEnabled => _isMaskingEnabled;
