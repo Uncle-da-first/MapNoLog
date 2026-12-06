@@ -4,7 +4,6 @@
          наружу, даже по ошибке будущего рефакторинга. -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-    <uses-permission android:name="${applicationId}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" />
     <application
         android:label="MapNoLog"
         android:name="${applicationName}"
