@@ -55,3 +55,9 @@ android/key.properties
 !.env.example
 google-services.json
 
+# Собранные артефакты не место в git: только Releases
+*.apk
+*.aab
+*.ap_
+*.idsig
+

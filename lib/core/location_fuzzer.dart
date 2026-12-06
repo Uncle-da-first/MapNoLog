@@ -71,7 +71,6 @@ class LocationFuzzer {
   static const double _earthRadius = 6378137.0;
 
   /// Max drift of the fuzzed point between updates while the user moves.
-  static const double _stepCapMps = 25.0; // ~90 km/h
 
   /// Max drift while the user is stationary — barely distinguishable from
   /// normal GPS wander on a parked phone.
@@ -132,16 +131,19 @@ class LocationFuzzer {
     double realLat,
     double realLon, {
     double? realSpeedMps,
-    double? realHeadingDeg,
     DateTime? at,
   }) {
     final now = at ?? DateTime.now();
 
     // --- stationary detection -------------------------------------------
+    // geolocator reports -1.0 when the platform cannot measure speed. That
+    // means "unknown", NOT "standing still": treating it as stationary would
+    // freeze the offset while the user is actually driving.
     final speed = realSpeedMps;
-    if (speed != null && speed.isFinite && speed < _stationaryMps) {
+    final speedKnown = speed != null && speed.isFinite && speed >= 0.0;
+    if (speedKnown && speed < _stationaryMps) {
       _stationarySince ??= now;
-    } else if (speed == null || !speed.isFinite || speed >= _stationaryMps) {
+    } else {
       _stationarySince = null;
     }
     final stationaryFor = _stationarySince == null
@@ -204,15 +206,16 @@ class LocationFuzzer {
 
     // --- kinematics derived from the FUZZED track only -------------------
     var reportedSpeed = 0.0;
-    var reportedHeading = realHeadingDeg ?? 0.0;
+    // Fallback heading must come from the fuzzed bearing — using the real
+    // heading here would leak the true course of travel on the first fix.
+    var reportedHeading = (_bearingRad * 180 / math.pi) % 360.0;
     if (_lastFuzzLat != null && _lastFuzzLon != null && _lastFuzzTime != null) {
       final dt = now.difference(_lastFuzzTime!).inMilliseconds / 1000.0;
       if (dt >= 0.2) {
         final dist =
             _haversineMeters(_lastFuzzLat!, _lastFuzzLon!, fuzzLat, fuzzLon);
-        reportedSpeed =
-            _stepCapMps.clamp(0.0, double.infinity) == 0 ? 0.0 : dist / dt;
-        reportedSpeed = reportedSpeed.clamp(0.0, _stepCapMps);
+        final capMps = frozen ? _frozenStepCapMps : maxSpeedMps;
+        reportedSpeed = (dist / dt).clamp(0.0, capMps);
         reportedHeading = _bearingDeg(_lastFuzzLat!, _lastFuzzLon!, fuzzLat, fuzzLon);
       } else {
         reportedSpeed = 0.0;

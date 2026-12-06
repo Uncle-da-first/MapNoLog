@@ -71,7 +71,7 @@ void main() {
       for (var i = 0; i < 400; i++) {
         // Пользователь едет строго на север, реальный heading = 0°.
         final s = f.next(realLat + i * 0.0001, realLon,
-            realSpeedMps: 11.0, realHeadingDeg: 0.0, at: t);
+            realSpeedMps: 11.0, at: t);
         if (s.headingDeg > 20 && s.headingDeg < 340) north++;
         t = t.add(const Duration(seconds: 1));
       }
@@ -85,6 +85,35 @@ void main() {
         final s = f.next(realLat + i * 0.0002, realLon, realSpeedMps: 25.0);
         expect(s.speedMps, lessThanOrEqualTo(25.0));
       }
+    });
+  });
+
+  group('stationary freeze', () {
+    test('known zero speed freezes the offset', () {
+      final f = LocationFuzzer(seed: 10);
+      var t = DateTime.utc(2026, 1, 1, 12);
+      // Разгон до «стоянки», чтобы freeze сработал после 10 с.
+      for (var i = 0; i < 15; i++) {
+        f.next(realLat, realLon, realSpeedMps: 0.0, at: t);
+        t = t.add(const Duration(seconds: 1));
+      }
+      final frozen = f.next(realLat, realLon, realSpeedMps: 0.0, at: t);
+      expect(frozen.isFrozen, isTrue);
+    });
+
+    test('unknown speed (-1) is not treated as standing still', () {
+      // geolocator отдаёт -1.0, когда платформа не умеет измерять скорость.
+      // Если считать это «стоянкой», оффсет замирает на ходу и карта
+      // показывает пешехода на месте.
+      final f = LocationFuzzer(seed: 11);
+      var t = DateTime.utc(2026, 1, 1, 12);
+      for (var i = 0; i < 15; i++) {
+        f.next(realLat + i * 0.0002, realLon, realSpeedMps: -1.0, at: t);
+        t = t.add(const Duration(seconds: 1));
+      }
+      final s = f.next(realLat, realLon, realSpeedMps: -1.0, at: t);
+      expect(s.isFrozen, isFalse,
+          reason: 'unknown speed was mistaken for a stationary user');
     });
   });
 

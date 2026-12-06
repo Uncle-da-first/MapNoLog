@@ -1,7 +1,22 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
+}
+
+// Релизная подпись берётся из android/key.properties (в .gitignore).
+// Debug-сертификат публично известен (alias `androiddebugkey`, пароль
+// `android`), поэтому debug-подписанный APK может выпустить кто угодно
+// с тем же именем пакета. Без key.properties сборка остаётся возможной
+// локально, но такой артефакт нельзя публиковать.
+val keystoreProperties = Properties()
+val keystorePropertiesFile = rootProject.file("key.properties")
+val hasReleaseKey = keystorePropertiesFile.exists()
+if (hasReleaseKey) {
+    FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
 }
 
 android {
@@ -26,11 +41,29 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (hasReleaseKey) {
+            create("release") {
+                keyAlias = keystoreProperties["keyAlias"] as String
+                keyPassword = keystoreProperties["keyPassword"] as String
+                storeFile = file(keystoreProperties["storeFile"] as String)
+                storePassword = keystoreProperties["storePassword"] as String
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseKey) {
+                signingConfigs.getByName("release")
+            } else {
+                // Локальные прогоны без ключа остаются возможными, но
+                // такой APK нельзя публиковать: он подписан debug-ключом.
+                signingConfigs.getByName("debug")
+            }
+            // R8 не включаем: проверять релизную сборку на устройстве
+            // пока негде, а необработанные keep-правила для плагина
+            // mock-локации ломают приложение молча — уже в релизе.
         }
     }
 }

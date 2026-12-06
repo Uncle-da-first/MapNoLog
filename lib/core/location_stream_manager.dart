@@ -18,6 +18,9 @@ enum LocationStreamStatus {
   /// Разрешение отклонено навсегда — нужны настройки.
   permissionDeniedForever,
 
+  /// Поток упал с ошибкой платформы (не путать с выключенной службой).
+  error,
+
   /// Ещё не запускались.
   idle,
 }
@@ -48,10 +51,25 @@ class LocationStreamManager {
   bool _isMaskingEnabled = false;
   LocationStreamStatus _status = LocationStreamStatus.idle;
 
+  /// true, когда пользователь стоит на месте и оффсет заморожен
+  /// (fuzzed-точка перестала дрейфовать). UI показывает это состояние.
+  bool _isFrozen = false;
+  bool get isFrozen => _isFrozen;
+
   // Контроллеры создаются один раз и НЕ закрываются при остановке потока:
   // иначе после выхода из фона поток нельзя переиспользовать.
   final _streamRealPosition = StreamController<Position>.broadcast();
   final _streamFuzzedPosition = StreamController<Position>.broadcast();
+  final _streamStatus = StreamController<LocationStreamStatus>.broadcast();
+
+  /// Изменения статуса (GPS выключили, разрешение отозвали) — UI слушает,
+  /// чтобы показать причину и кнопку повтора.
+  Stream<LocationStreamStatus> get statusStream => _streamStatus.stream;
+
+  void _setStatus(LocationStreamStatus next) {
+    _status = next;
+    if (!_streamStatus.isClosed) _streamStatus.add(next);
+  }
 
   bool _started = false;
 
@@ -66,7 +84,7 @@ class LocationStreamManager {
 
     final serviceEnabled = await Geolocator.isLocationServiceEnabled();
     if (!serviceEnabled) {
-      _status = LocationStreamStatus.serviceDisabled;
+      _setStatus(LocationStreamStatus.serviceDisabled);
       return _status;
     }
 
@@ -75,11 +93,11 @@ class LocationStreamManager {
       permission = await Geolocator.requestPermission();
     }
     if (permission == LocationPermission.denied) {
-      _status = LocationStreamStatus.permissionDenied;
+      _setStatus(LocationStreamStatus.permissionDenied);
       return _status;
     }
     if (permission == LocationPermission.deniedForever) {
-      _status = LocationStreamStatus.permissionDeniedForever;
+      _setStatus(LocationStreamStatus.permissionDeniedForever);
       return _status;
     }
 
@@ -112,28 +130,34 @@ class LocationStreamManager {
           longitude: sample.longitude,
           timestamp: position.timestamp,
           accuracy: sample.accuracy,
-          altitude: position.altitude,
-          altitudeAccuracy: position.altitudeAccuracy,
+          // Вертикаль не зашумить осмысленно: истинные altitude/floor
+          // ("47 м над морем, 3-й этаж") сужают здание даже при сдвинутых
+          // по горизонтали координатах. Отдаём «неизвестно».
+          altitude: 0.0,
+          altitudeAccuracy: 0.0,
           heading: sample.headingDeg,
           headingAccuracy: 10.0,
           speed: sample.speedMps,
           speedAccuracy: 1.0,
-          floor: position.floor,
+          floor: null,
           isMocked: true,
         );
 
+        _isFrozen = sample.isFrozen;
         _streamFuzzedPosition.add(fuzzed);
         onFuzzedPosition(fuzzed);
       },
       onError: (Object error, StackTrace stack) {
         debugPrint('GPS stream error: $error');
-        _status = LocationStreamStatus.serviceDisabled;
+        // Ошибка потока ≠ «служба выключена»: не подменяем причину,
+        // чтобы UI не отправлял пользователя в настройки зря.
+        _setStatus(LocationStreamStatus.error);
       },
       cancelOnError: false,
     );
 
     _started = true;
-    _status = LocationStreamStatus.running;
+    _setStatus(LocationStreamStatus.running);
     return _status;
   }
 
@@ -154,7 +178,7 @@ class LocationStreamManager {
     _gpsSubscription?.cancel();
     _gpsSubscription = null;
     _started = false;
-    _status = LocationStreamStatus.idle;
+    _setStatus(LocationStreamStatus.idle);
   }
 
   /// Полностью освободить ресурсы при выходе из приложения.
@@ -164,6 +188,7 @@ class LocationStreamManager {
     _started = false;
     await _streamRealPosition.close();
     await _streamFuzzedPosition.close();
+    await _streamStatus.close();
   }
 
   Stream<Position> get streamRealPosition => _streamRealPosition.stream;

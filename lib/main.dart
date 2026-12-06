@@ -49,7 +49,8 @@ class MainMixerScreen extends StatefulWidget {
   State<MainMixerScreen> createState() => _MainMixerScreenState();
 }
 
-class _MainMixerScreenState extends State<MainMixerScreen> {
+class _MainMixerScreenState extends State<MainMixerScreen>
+    with WidgetsBindingObserver {
   final LocationStreamManager _stream = LocationStreamManager();
 
   StreamSubscription<Position>? _realSub;
@@ -68,8 +69,19 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _checkMockLocation();
     _startStream();
+  }
+
+  /// Пользователь вернулся из настроек: разрешение могли выдать, а GPS —
+  /// включить. Без этого приложение навсегда оставалось бы с мёртвым потоком.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        _status != LocationStreamStatus.running) {
+      _retryStream();
+    }
   }
 
   Future<void> _checkMockLocation() async {
@@ -83,6 +95,7 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _realSub?.cancel();
     _fuzzedSub?.cancel();
     // Снимаем mock при выходе, чтобы система не осталась на «замороженной»
@@ -92,7 +105,20 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
     super.dispose();
   }
 
+  Future<void> _retryStream() async {
+    _checkMockLocation();
+    _stream.pause();
+    if (mounted) setState(() => _status = LocationStreamStatus.idle);
+    await _startStream();
+  }
+
   Future<void> _startStream() async {
+    // Повторный запуск не должен плодить подписки.
+    await _realSub?.cancel();
+    await _fuzzedSub?.cancel();
+    _realSub = null;
+    _fuzzedSub = null;
+
     final status = await _stream.start(
       accuracy: LocationAccuracy.high,
       distanceFilterMeters: 2,
@@ -157,6 +183,8 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
         return 'Нет разрешения на геолокацию. Разрешите приложению доступ к местоположению.';
       case LocationStreamStatus.permissionDeniedForever:
         return 'Разрешение отклонено навсегда. Откройте настройки приложения → Разрешения → Местоположение.';
+      case LocationStreamStatus.error:
+        return 'Поток геолокации упал с ошибкой платформы. Нажмите «Повторить».';
       case LocationStreamStatus.running:
       case LocationStreamStatus.idle:
         return '';
@@ -246,7 +274,15 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
                 borderColor: Colors.orangeAccent,
                 textColor: Colors.orangeAccent,
               ),
-              const SizedBox(height: 16),
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton.icon(
+                  onPressed: _retryStream,
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: const Text('Повторить'),
+                ),
+              ),
+              const SizedBox(height: 8),
             ],
             if (_mockChecked && !_mockLocationOk) ...[
               _banner(
@@ -283,9 +319,11 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
             ),
             if (_stream.isMaskingEnabled) ...[
               const SizedBox(height: 10),
-              const Text(
-                'Non-linear fuzzing active: chaotic vector + jitter + drift envelope.\n'
-                'Speed and heading are derived from the fuzzed track, not from real GPS.',
+              Text(
+                _stream.isFrozen
+                    ? 'Stationary — offset frozen. The fuzzed point stops drifting while you stand still.'
+                    : 'Non-linear fuzzing active: chaotic vector + jitter + drift envelope.\n'
+                        'Speed and heading are derived from the fuzzed track, not from real GPS.',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   color: Color(0xFF1D9E75),
@@ -300,7 +338,11 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
               child: Switch(
                 value: _stream.isMaskingEnabled,
                 activeThumbColor: const Color(0xFF1D9E75),
-                onChanged: _toggleMasking,
+                // Слой бессмыслен без живого GPS-потока: не даём включить
+                // «защиту», которая молча ничего не делает.
+                onChanged: _status == LocationStreamStatus.running
+                    ? _toggleMasking
+                    : null,
               ),
             ),
             const SizedBox(height: 15),

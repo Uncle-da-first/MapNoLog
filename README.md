@@ -47,6 +47,37 @@ Map apps collect your precise location history, search queries, route patterns, 
 * **Target OS:** Android (Primary), iOS (Planned)
 * **Architecture:** Fully On-Device / Stateless
 
+## 🔨 Building a release APK
+
+A published APK must be signed with your own key — a debug-signed one is worse
+than unsigned, because the debug certificate is publicly known (alias
+`androiddebugkey`, password `android`), so anyone could ship a "MapNoLog
+update" with the same package name.
+
+```bash
+keytool -genkeypair -v -keystore ~/mapnolog-release.jks \
+  -keyalg RSA -keysize 4096 -validity 10000 -alias mapnolog
+```
+
+Then create `android/key.properties` (git-ignored) next to the Gradle files:
+
+```properties
+storeFile=/absolute/path/to/mapnolog-release.jks
+storePassword=...
+keyAlias=mapnolog
+keyPassword=...
+```
+
+```bash
+flutter build apk --release --split-per-abi
+```
+
+`--split-per-abi` produces ~15 MB APKs per architecture instead of one 43 MB
+fat APK. Without `android/key.properties` the build still works locally but
+stays debug-signed — never upload that artifact.
+
+Quality gate: `flutter analyze && flutter test` (also run in CI on every push).
+
 ## 🚀 Project Status & Contribution
 🛠️ **MVP is in active development.** We are building a Flutter-based Android app focusing on the core location fuzzing toggle. 
 
