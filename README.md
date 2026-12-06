@@ -85,8 +85,8 @@ Quality gate: `flutter analyze && flutter test` (also run in CI on every push).
 Release signatures must show this certificate:
 
 ```
-Owner: CN=MapNoLog, O=MapNoLog, OU=Release, C=RU
-SHA-256: 62:DF:AF:F3:84:27:76:23:21:11:37:15:95:33:31:81:55:BC:76:3E:3C:7E:84:4F:9C:4F:E3:4B:CC:5D:90:82
+Subject: CN=MapNoLog
+SHA-256: 19:C6:C3:FD:D3:73:CE:02:A0:F0:78:FD:20:56:13:8D:6D:E5:84:24:E1:0D:CE:C4:A2:3A:83:B3:4D:17:12:CD
 Valid until: 2054-04-23
 ```
 
