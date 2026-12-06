@@ -7,7 +7,8 @@ plugins {
 android {
     namespace = "com.mapnolog.app"
     compileSdk = flutter.compileSdkVersion
-    ndkVersion = flutter.ndkVersion
+    // NDK намеренно не задаётся: в проекте нет нативного C/C++ кода,
+    // а установка NDK добавляет ~2.5 ГБ к размеру сборки.
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

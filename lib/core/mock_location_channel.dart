@@ -13,16 +13,36 @@ class MockLocationChannel {
   static const MethodChannel _channel = MethodChannel('mapnolog/mocklocation');
 
   /// Установить зашумлённое местоположение в системе Android.
+  ///
+  /// [speedMps], [headingDeg] и [accuracy] должны быть рассчитаны от
+  /// fuzzed-трека, а не взяты из реального GPS: иначе карта восстановит
+  /// фактическую скорость и направление движения пользователя.
   /// Возвращает true при успехе.
-  static Future<bool> setMockLocation(double latitude, double longitude) async {
+  static Future<bool> setMockLocation(
+    double latitude,
+    double longitude, {
+    double? speedMps,
+    double? headingDeg,
+    double? accuracy,
+  }) async {
     try {
       final result = await _channel.invokeMethod<bool>(
         'setMockLocation',
-        {'latitude': latitude, 'longitude': longitude},
+        <String, dynamic>{
+          'latitude': latitude,
+          'longitude': longitude,
+          'speed': ?speedMps,
+          'heading': ?headingDeg,
+          'accuracy': ?accuracy,
+        },
       );
       return result == true;
     } on PlatformException catch (e) {
       debugPrint('MockLocationChannel error: ${e.message}');
+      return false;
+    } on MissingPluginException {
+      // Плагин не зарегистрирован (например, запуск на iOS или в тесте).
+      debugPrint('MockLocationChannel: native plugin not registered');
       return false;
     } catch (e) {
       debugPrint('MockLocationChannel unexpected error: $e');
@@ -37,6 +57,8 @@ class MockLocationChannel {
       return result == true;
     } on PlatformException catch (e) {
       debugPrint('MockLocationChannel stop error: ${e.message}');
+      return false;
+    } on MissingPluginException {
       return false;
     } catch (e) {
       debugPrint('MockLocationChannel stop unexpected error: $e');

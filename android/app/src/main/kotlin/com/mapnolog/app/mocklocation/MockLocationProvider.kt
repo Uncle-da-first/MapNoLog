@@ -1,11 +1,11 @@
 package com.mapnolog.app.mocklocation
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.location.Location
 import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.annotation.RequiresApi
 import io.flutter.embedding.engine.plugins.FlutterPlugin
@@ -20,10 +20,14 @@ import io.flutter.plugin.common.MethodChannel
  *
  * Требования:
  *   • android.permission.ACCESS_FINE_LOCATION
- *   • android.permission.ACCESS_MOCK_LOCATION
- *   • На устройстве включена опция "Mock locations" (режим разработчика)
- *   • Приложение установлено как выбранный источник mock location
- *     (Настройки → Разработчики → Приложение для фиктивного определения места)
+ *   • На устройстве приложение выбрано как источник фиктивных местоположений
+ *     (Настройки → Для разработчиков → Приложение для фиктивного определения места)
+ *
+ * Важно: эта permission-level проверка намеренно НЕ полагается на
+ * Settings.Secure.ALLOW_MOCK_LOCATION (устарел с API 23 и на большинстве
+ * устройств всегда 0). Достаточным условием является выбор нашего пакета
+ * в MOCK_LOCATION_APP; реальная проверка прав происходит в момент
+ * setTestProviderLocation, и его SecurityException отдаётся наверх как false.
  */
 class MockLocationProvider : FlutterPlugin, MethodChannel.MethodCallHandler {
 
@@ -31,34 +35,47 @@ class MockLocationProvider : FlutterPlugin, MethodChannel.MethodCallHandler {
     private lateinit var locationManager: LocationManager
     private lateinit var channel: MethodChannel
 
-    private const val PROVIDER_NAME = "mapnolog_fuzzed"
-    private const val CHANNEL = "mapnolog/mocklocation"
+    private companion object {
+        const val PROVIDER_NAME = "mapnolog_fuzzed"
+        const val CHANNEL = "mapnolog/mocklocation"
+
+        /** Минимальный интервал между подменами: дешевле батареи, незаметнее. */
+        const val MIN_UPDATE_INTERVAL_MS = 500L
+    }
 
     private var providerRegistered = false
+    private var lastUpdateMs = 0L
 
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
         context = flutterPluginBinding.applicationContext
         locationManager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
         channel = MethodChannel(flutterPluginBinding.binaryMessenger, CHANNEL)
         channel.setMethodCallHandler(this)
-
-        // Регистрируем тестовый провайдер один раз при старте
-        registerProviderOnce()
+        // Провайдер НЕ регистрируется на старте: без выбранного mock-app
+        // addTestProvider падает с SecurityException и засоряет лог.
+        // Регистрация происходит лениво при первой подмене.
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "setMockLocation" -> {
-                val lat = call.argument<Double>("latitude") ?: 0.0
-                val lon = call.argument<Double>("longitude") ?: 0.0
-                result.success(setMockLocation(lat, lon))
+                val lat = call.argument<Double>("latitude")
+                val lon = call.argument<Double>("longitude")
+                if (lat == null || lon == null ||
+                    lat.isNaN() || lon.isNaN() ||
+                    lat !in -90.0..90.0 || lon !in -180.0..180.0
+                ) {
+                    // Некорректные координаты не должны доходить до LocationManager.
+                    result.success(false)
+                    return
+                }
+                val speed = call.argument<Double>("speed")
+                val heading = call.argument<Double>("heading")
+                val accuracy = call.argument<Double>("accuracy")
+                result.success(setMockLocation(lat, lon, speed, heading, accuracy))
             }
-            "stopMockLocation" -> {
-                result.success(stopMockLocation())
-            }
-            "isMockLocationEnabled" -> {
-                result.success(isMockLocationAvailable())
-            }
+            "stopMockLocation" -> result.success(stopMockLocation())
+            "isMockLocationEnabled" -> result.success(isMockLocationAvailable())
             else -> result.notImplemented()
         }
     }
@@ -68,77 +85,113 @@ class MockLocationProvider : FlutterPlugin, MethodChannel.MethodCallHandler {
         stopMockLocation()
     }
 
-    /// Регистрируем test provider один раз. На API 30+ тоже нужен addTestProvider,
-    /// иначе setTestProviderLocation вернёт false / выбросит исключение.
-    private fun registerProviderOnce() {
-        if (providerRegistered) return
-        try {
+    private fun ensureProvider(): Boolean {
+        if (providerRegistered) return true
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 registerProviderApi30()
             } else {
                 registerProviderLegacy()
             }
             providerRegistered = true
+            true
+        } catch (e: SecurityException) {
+            // Приложение не выбрано как mock provider — это нормальный
+            // сценарий, UI покажет подсказку.
+            providerRegistered = false
+            false
         } catch (e: Exception) {
             providerRegistered = false
+            false
         }
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
     private fun registerProviderApi30() {
-        // На Android 11+ addTestProvider всё ещё работает для приложений с ACCESS_MOCK_LOCATION
+        try {
+            locationManager.removeTestProvider(PROVIDER_NAME)
+        } catch (_: Exception) {
+            // Провайдера ещё нет — это ожидаемо.
+        }
         locationManager.addTestProvider(
             PROVIDER_NAME,
             false, // requiresNetwork
             false, // requiresSatellite
-            true,  // requiresCell
+            false, // requiresCell
             true,  // hasAltitude
             true,  // hasSpeed
             true,  // hasBearing
             true,  // hasVerticalAccuracy
             android.location.Criteria.POWER_LOW,
-            android.location.Criteria.ACCURACY_FINE
+            android.location.Criteria.ACCURACY_FINE,
         )
         locationManager.setTestProviderEnabled(PROVIDER_NAME, true)
-        locationManager.setTestProviderStatus(
-            PROVIDER_NAME,
-            LocationManager.AVAILABLE,
-            null,
-            System.currentTimeMillis()
-        )
     }
 
     @Suppress("DEPRECATION")
     private fun registerProviderLegacy() {
+        try {
+            locationManager.removeTestProvider(PROVIDER_NAME)
+        } catch (_: Exception) {
+            // ignore
+        }
         locationManager.addTestProvider(
             PROVIDER_NAME,
-            false, false, true, true, true, true, true,
+            false, false, false, true, true, true, true,
             android.location.Criteria.POWER_LOW,
-            android.location.Criteria.ACCURACY_FINE
+            android.location.Criteria.ACCURACY_FINE,
         )
         locationManager.setTestProviderEnabled(PROVIDER_NAME, true)
     }
 
-    private fun setMockLocation(latitude: Double, longitude: Double): Boolean {
-        if (!providerRegistered) {
-            registerProviderOnce()
-            if (!providerRegistered) return false
-        }
+    private fun setMockLocation(
+        latitude: Double,
+        longitude: Double,
+        speed: Double?,
+        heading: Double?,
+        accuracy: Double?,
+    ): Boolean {
+        if (!ensureProvider()) return false
 
-        // Реалистичная точность 12–25 м + небольшой шум, чтобы не выглядеть как симулятор
-        val accuracy = 12.0f + (Math.random() * 13.0f).toFloat()
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastUpdateMs < MIN_UPDATE_INTERVAL_MS) {
+            // Слишком частые апдейты не нужны и заметны как «дёрганый» трек.
+            return true
+        }
+        lastUpdateMs = now
+
+        // Точность приходит от fuzzer — реалистичный диапазон 8–25 м.
+        val reportedAccuracy = (accuracy ?: 12.0).toFloat().coerceIn(3.0f, 60.0f)
 
         val location = Location(PROVIDER_NAME).apply {
             this.latitude = latitude
             this.longitude = longitude
-            this.accuracy = accuracy
+            this.accuracy = reportedAccuracy
             this.time = System.currentTimeMillis()
+            // Android отбрасывает фиксы без elapsedRealtimeNanos как «старые»:
+            // без этой строки точка на карте может не обновиться вовсе.
+            this.elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
+            if (speed != null && speed.isFinite() && speed >= 0.0) {
+                this.speed = speed.toFloat()
+                this.speedAccuracyMetersPerSecond = 0.8f
+            }
+            if (heading != null && heading.isFinite()) {
+                this.bearing = (heading.toFloat() % 360f + 360f) % 360f
+                this.bearingAccuracyDegrees = 10f
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                this.verticalAccuracyMeters = 5f
+            }
+            // Маркер, по которому приложение может отличить свою же подмену.
             this.extras = Bundle().apply { putString("source", "mapnolog") }
         }
 
         return try {
             locationManager.setTestProviderLocation(PROVIDER_NAME, location)
             true
+        } catch (e: SecurityException) {
+            providerRegistered = false
+            false
         } catch (e: Exception) {
             false
         }
@@ -146,44 +199,45 @@ class MockLocationProvider : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     private fun stopMockLocation(): Boolean {
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                locationManager.setTestProviderEnabled(PROVIDER_NAME, false)
-                locationManager.removeTestProvider(PROVIDER_NAME)
-            } else {
+            if (providerRegistered) {
                 locationManager.setTestProviderEnabled(PROVIDER_NAME, false)
                 locationManager.removeTestProvider(PROVIDER_NAME)
             }
             providerRegistered = false
+            lastUpdateMs = 0L
             true
         } catch (e: Exception) {
+            providerRegistered = false
             false
         }
     }
 
+    /**
+     * Проверка «выбрано ли наше приложение как mock provider».
+     *
+     * MOCK_LOCATION_APP доступен только владельцу настройки на некоторых
+     * прошивках, поэтому если прочитать его нельзя — считаем, что проверка
+     * не удалась, и НЕ рапортуем true (best-effort).
+     */
     private fun isMockLocationAvailable(): Boolean {
         return try {
-            // Android 6+: главный критерий — выбран ли наш package как mock location app
+            // Settings.Secure.MOCK_LOCATION_APP скрыт из SDK ( unsupported),
+            // читаем по имени ключа — значение то же.
             val mockApp = Settings.Secure.getString(
                 context.contentResolver,
-                "mock_location_app" // Settings.Secure.MOCK_LOCATION_APP (устарел с API 23, но константа ещё нужна)
+                "mock_location_app",
             )
+            if (mockApp != null) return mockApp == context.packageName
 
-            if (mockApp != null && mockApp == context.packageName) {
-                return true
-            }
-
-            // Fallback для очень старых устройств (API < 23)
+            // На API < 23 старое поведение: глобальный флаг разрешения.
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
                 @Suppress("DEPRECATION")
-                val legacy = Settings.Secure.getInt(
+                return Settings.Secure.getInt(
                     context.contentResolver,
                     Settings.Secure.ALLOW_MOCK_LOCATION,
-                    0
+                    0,
                 ) == 1
-                return legacy
             }
-
-            // На современных Android, если MOCK_LOCATION_APP не наш — mock недоступен
             false
         } catch (_: Exception) {
             false

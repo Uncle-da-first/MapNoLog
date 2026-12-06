@@ -14,10 +14,20 @@ Every time you open Google Maps, Apple Maps, or any navigation app, your real GP
 Map apps collect your precise location history, search queries, route patterns, and device fingerprint continuously — even when you're not actively navigating. This data is used for profiling, sold to advertisers, and retained indefinitely. Existing privacy-focused maps (OsmAnd, Organic Maps) require switching away from familiar apps and accepting lower map quality.
 
 ## 🛡️ Core Features
-* **🎯 Non-Linear Location Fuzzing:** Your real location is shown to you accurately, but the map app receives a chaotic stream (±300–800 m base offset, high-frequency jitter ±60 m, drifting bearing). Unlike simple linear offsets, this moving cloud cannot be averaged back to your real home, work, or shop addresses. Traffic/jam data stays real because it's requested for the fuzzed zone.
-* **🔄 Identity Rotation:** Advertising IDs and session identifiers are rotated regularly, preventing long-term behavioral profiling.
-* **📱 On-Device Only:** No server, no account, no data ever leaves your device through us.
-* **🗺️ Works with Any Map App:** Seamlessly use Google Maps, Apple Maps, Waze, or any other navigation app.
+* **🎯 Non-Linear Location Fuzzing:** Your real location is shown to you accurately, but the map app receives a chaotic stream (250–900 m base offset, ±40 m jitter, drifting bearing, auto-rotation every 45 s). Unlike simple linear offsets, this moving cloud cannot be averaged back to your real home, work, or shop addresses — the mean error stays at hundreds of meters even after an hour of samples. Traffic/jam data stays real because it's requested for the fuzzed zone.
+* **🧭 No Motion Leak:** Speed, heading and accuracy reported to the map are derived from the fuzzed track, never copied from the real GPS. Otherwise a map app would rebuild your true route from metadata while the coordinates look masked.
+* **🅿️ Stationary Freeze:** When you stop moving, the offset stops drifting (sub-meter wander only). A parked phone must not appear to drive 900 m around the block — that is both a privacy tell and false traffic data.
+* **📱 On-Device Only:** No server, no account, no `INTERNET` permission — the app is technically incapable of sending your coordinates anywhere.
+* **🗺️ Works with Any Map App:** Seamlessly use Google Maps, Apple Maps, Waze, or any other navigation app that reads the system location provider.
+
+---
+
+## ⚠️ Known limitations / roadmap
+
+* **Identity Rotation is not implemented yet.** Advertising-ID rotation requires a Google Play Services dependency; it is planned, not shipped. The README previously advertised it — that was premature.
+* **Mock location permission** must be granted manually: Settings → Developer options → *Select mock location app* → MapNoLog. Android 6+ does not allow a normal app to become the location provider any other way.
+* **No foreground service yet**, so background tracking on Android 12+ may be interrupted by the system.
+
 
 ---
 

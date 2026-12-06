@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import 'core/location_stream_manager.dart';
 import 'core/mock_location_channel.dart';
+
 /// --------------------------------------------------------------------
 /// MapNoLog — Privacy layer for map apps.
 /// --------------------------------------------------------------------
@@ -51,12 +52,18 @@ class MainMixerScreen extends StatefulWidget {
 class _MainMixerScreenState extends State<MainMixerScreen> {
   final LocationStreamManager _stream = LocationStreamManager();
 
+  StreamSubscription<Position>? _realSub;
+  StreamSubscription<Position>? _fuzzedSub;
+
   double _realLat = 0.0;
   double _realLon = 0.0;
   double _outputLat = 0.0;
   double _outputLon = 0.0;
 
   bool _mockLocationOk = false;
+  bool _mockChecked = false;
+  LocationStreamStatus _status = LocationStreamStatus.idle;
+  String? _lastMockError;
 
   @override
   void initState() {
@@ -67,54 +74,71 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
 
   Future<void> _checkMockLocation() async {
     final ok = await MockLocationChannel.isMockLocationEnabled();
-    if (mounted) {
-      setState(() => _mockLocationOk = ok);
-    }
+    if (!mounted) return;
+    setState(() {
+      _mockLocationOk = ok;
+      _mockChecked = true;
+    });
   }
 
   @override
   void dispose() {
-    _stream.stop();
+    _realSub?.cancel();
+    _fuzzedSub?.cancel();
+    // Снимаем mock при выходе, чтобы система не осталась на «замороженной»
+    // точке после закрытия приложения.
+    MockLocationChannel.stopMockLocation();
+    _stream.pause();
     super.dispose();
   }
 
   Future<void> _startStream() async {
-    await _stream.start(
+    final status = await _stream.start(
       accuracy: LocationAccuracy.high,
-      distanceFilterMeters: 2.0,
-      onFuzzedPosition: (Position pos) {
-        if (_stream.isMaskingEnabled) {
-          // В систему уходит только зашумлённая позиция
-          MockLocationChannel.setMockLocation(pos.latitude, pos.longitude);
-        } else {
-          // Слой выключен — снимаем mock, система возвращается к реальному GPS
-          MockLocationChannel.stopMockLocation();
+      distanceFilterMeters: 2,
+      onFuzzedPosition: (Position pos) async {
+        if (!_stream.isMaskingEnabled) return;
+        final ok = await MockLocationChannel.setMockLocation(
+          pos.latitude,
+          pos.longitude,
+          speedMps: pos.speed,
+          headingDeg: pos.heading,
+          accuracy: pos.accuracy,
+        );
+        if (!ok && mounted) {
+          setState(() => _lastMockError =
+              'Не удалось подменить координаты. Проверьте, что MapNoLog выбран '
+              'как приложение для фиктивных местоположений.');
         }
       },
     );
 
-    _stream.streamRealPosition.listen((pos) {
-      if (mounted) {
-        setState(() {
-          _realLat = pos.latitude;
-          _realLon = pos.longitude;
-        });
-      }
+    if (!mounted) return;
+    setState(() => _status = status);
+
+    // Подписки сохраняем, чтобы отменить в dispose — иначе setState
+    // вызывается на мёртвом виджете.
+    _realSub = _stream.streamRealPosition.listen((pos) {
+      if (!mounted) return;
+      setState(() {
+        _realLat = pos.latitude;
+        _realLon = pos.longitude;
+      });
     });
 
-    _stream.streamFuzzedPosition.listen((pos) {
-      if (mounted) {
-        setState(() {
-          _outputLat = pos.latitude;
-          _outputLon = pos.longitude;
-        });
-      }
+    _fuzzedSub = _stream.streamFuzzedPosition.listen((pos) {
+      if (!mounted) return;
+      setState(() {
+        _outputLat = pos.latitude;
+        _outputLon = pos.longitude;
+      });
     });
   }
 
   void _toggleMasking(bool value) {
     setState(() {
       _stream.setMasking(value);
+      _lastMockError = null;
     });
     if (!value) {
       // Сразу снимаем mock, не дожидаясь следующего GPS-фикса
@@ -125,9 +149,24 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
     }
   }
 
+  String _statusMessage() {
+    switch (_status) {
+      case LocationStreamStatus.serviceDisabled:
+        return 'Геолокация выключена в системе. Включите GPS, чтобы увидеть координаты.';
+      case LocationStreamStatus.permissionDenied:
+        return 'Нет разрешения на геолокацию. Разрешите приложению доступ к местоположению.';
+      case LocationStreamStatus.permissionDeniedForever:
+        return 'Разрешение отклонено навсегда. Откройте настройки приложения → Разрешения → Местоположение.';
+      case LocationStreamStatus.running:
+      case LocationStreamStatus.idle:
+        return '';
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
+    final statusMessage = _statusMessage();
+
     return Scaffold(
       appBar: AppBar(
         title: const Text(
@@ -138,10 +177,9 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
         backgroundColor: const Color(0xFF16161A),
         elevation: 0,
       ),
-      body: Padding(
+      body: SingleChildScrollView(
         padding: const EdgeInsets.all(20.0),
         child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
           children: [
             Container(
               padding: const EdgeInsets.all(20),
@@ -160,7 +198,9 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
               child: Row(
                 children: [
                   Icon(
-                    _stream.isMaskingEnabled ? Icons.shield_rounded : Icons.gpp_bad_rounded,
+                    _stream.isMaskingEnabled
+                        ? Icons.shield_rounded
+                        : Icons.gpp_bad_rounded,
                     color: _stream.isMaskingEnabled
                         ? const Color(0xFF1D9E75)
                         : const Color(0xFFD32F2F),
@@ -172,7 +212,9 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          _stream.isMaskingEnabled ? 'PRIVACY ACTIVE' : 'TRACKING RISK',
+                          _stream.isMaskingEnabled
+                              ? 'PRIVACY ACTIVE'
+                              : 'TRACKING RISK',
                           style: TextStyle(
                             fontSize: 18,
                             fontWeight: FontWeight.bold,
@@ -196,24 +238,35 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
                 ],
               ),
             ),
-            const SizedBox(height: 40),
-            if (!_mockLocationOk) ...[
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF3E2723),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: Colors.orangeAccent),
-                ),
-                child: const Text(
-                  '⚠️ Mock Location не выбран.\n'
-                  'Настройки → Для разработчиков → '
-                  'Выберите приложение для фиктивных местоположений → MapNoLog',
-                  style: TextStyle(color: Colors.orangeAccent, fontSize: 13),
-                ),
+            const SizedBox(height: 24),
+            if (statusMessage.isNotEmpty) ...[
+              _banner(
+                statusMessage,
+                color: const Color(0xFF3E2723),
+                borderColor: Colors.orangeAccent,
+                textColor: Colors.orangeAccent,
               ),
-              const SizedBox(height: 20),
+              const SizedBox(height: 16),
+            ],
+            if (_mockChecked && !_mockLocationOk) ...[
+              _banner(
+                '⚠️ Mock Location не выбран.\n'
+                'Настройки → Для разработчиков → '
+                'Выберите приложение для фиктивных местоположений → MapNoLog',
+                color: const Color(0xFF3E2723),
+                borderColor: Colors.orangeAccent,
+                textColor: Colors.orangeAccent,
+              ),
+              const SizedBox(height: 16),
+            ],
+            if (_lastMockError != null) ...[
+              _banner(
+                _lastMockError!,
+                color: const Color(0xFF2B1616),
+                borderColor: const Color(0xFFD32F2F),
+                textColor: const Color(0xFFEF9A9A),
+              ),
+              const SizedBox(height: 16),
             ],
             _buildCoordinateTile(
               'Real GPS (From Satellites)',
@@ -230,20 +283,23 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
             ),
             if (_stream.isMaskingEnabled) ...[
               const SizedBox(height: 10),
-              Text(
-                'Non-linear fuzzing active: chaotic vector + jitter + drift envelope.',
-                style: const TextStyle(
+              const Text(
+                'Non-linear fuzzing active: chaotic vector + jitter + drift envelope.\n'
+                'Speed and heading are derived from the fuzzed track, not from real GPS.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
                   color: Color(0xFF1D9E75),
                   fontWeight: FontWeight.w500,
+                  fontSize: 12,
                 ),
               ),
             ],
-            const SizedBox(height: 50),
+            const SizedBox(height: 40),
             Transform.scale(
               scale: 1.5,
               child: Switch(
                 value: _stream.isMaskingEnabled,
-                activeColor: const Color(0xFF1D9E75),
+                activeThumbColor: const Color(0xFF1D9E75),
                 onChanged: _toggleMasking,
               ),
             ),
@@ -252,8 +308,30 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
               'Toggle Dynamic Privacy Layer',
               style: TextStyle(fontSize: 16, color: Colors.white54),
             ),
+            const SizedBox(height: 20),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _banner(
+    String text, {
+    required Color color,
+    required Color borderColor,
+    required Color textColor,
+  }) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: color,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: borderColor),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(color: textColor, fontSize: 13),
       ),
     );
   }
@@ -276,11 +354,17 @@ class _MainMixerScreenState extends State<MainMixerScreen> {
         children: [
           Text(
             title,
-            style: TextStyle(fontSize: 12, color: color, fontWeight: FontWeight.bold),
+            style: TextStyle(
+              fontSize: 12,
+              color: color,
+              fontWeight: FontWeight.bold,
+            ),
           ),
           const SizedBox(height: 6),
           Text(
-            lat == 0.0 ? 'Waiting for GPS fix...' : 'Lat: ${lat.toStringAsFixed(6)} | Lon: ${lon.toStringAsFixed(6)}',
+            lat == 0.0
+                ? 'Waiting for GPS fix...'
+                : 'Lat: ${lat.toStringAsFixed(6)} | Lon: ${lon.toStringAsFixed(6)}',
             style: const TextStyle(
               fontSize: 15,
               fontFamily: 'monospace',
