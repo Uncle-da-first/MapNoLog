@@ -76,7 +76,25 @@ flutter build apk --release --split-per-abi
 fat APK. Without `android/key.properties` the build still works locally but
 stays debug-signed — never upload that artifact.
 
+Keep the `.jks` **outside the repository** and back it up in two places: losing it
+means you can never update the app again (Android only accepts updates signed with
+the same key).
+
 Quality gate: `flutter analyze && flutter test` (also run in CI on every push).
+
+Release signatures must show this certificate:
+
+```
+Owner: CN=MapNoLog, O=MapNoLog, OU=Release, C=RU
+SHA-256: 62:DF:AF:F3:84:27:76:23:21:11:37:15:95:33:31:81:55:BC:76:3E:3C:7E:84:4F:9C:4F:E3:4B:CC:5D:90:82
+Valid until: 2054-04-23
+```
+
+Verify any APK before publishing:
+
+```bash
+apksigner verify --print-certs app-release.apk | grep -i sha-256
+```
 
 ## 🚀 Project Status & Contribution
 🛠️ **MVP is in active development.** We are building a Flutter-based Android app focusing on the core location fuzzing toggle. 
